@@ -90,7 +90,7 @@ app.post('/api/v1/payin', async (req, res) => {
         mch_id: merchant.id,
         mch_order_id: merchant_order_id || payinId,
         status: "pending_merchant_confirm",
-        time: new Date().toLocaleString()
+        time: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) 
       })
     });
 
