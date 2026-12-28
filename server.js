@@ -12,7 +12,7 @@ const dbParts = ["https:", "", "bb-pay-be48b-default-rtdb.asia-southeast1.fireba
 const DB = dbParts[0] + "//" + dbParts[2] + "." + dbParts[3];
 
 app.get('/', (req, res) => {
-  res.json({ status: "BB PAY B2B Gateway API Online", version: "2.0" });
+  res.json({ status: "BB PAY B2B Gateway API Online", version: "2.1-Strict" });
 });
 
 // 1. MERCHANT WITHDRAW -> BB PAY BUY MARKET
@@ -58,58 +58,111 @@ app.post('/api/v1/payout', async (req, res) => {
   }
 });
 
-// 2. MERCHANT DEPOSIT -> BB PAY SELLER UPI (LOCKS SELLER BALANCE)
+// 2. MERCHANT DEPOSIT -> STRICTLY ACTIVE & SELL-ALLOWED WALLET ONLY
 app.post('/api/v1/payin', async (req, res) => {
   try {
     const apiKey = req.headers['x-api-key'];
     const { merchant_order_id, amount } = req.body;
     if (!apiKey || !amount) return res.status(400).json({ error: "Missing API Key or amount" });
 
-    const [mRes, uRes] = await Promise.all([fetch(`${DB}/merchants.json`), fetch(`${DB}/users.json`)]);
+    const [mRes, uRes, sRes] = await Promise.all([
+      fetch(`${DB}/merchants.json`),
+      fetch(`${DB}/users.json`),
+      fetch(`${DB}/settings.json`)
+    ]);
     const merchants = await mRes.json();
     const users = await uRes.json();
+    const settings = (await sRes.json()) || {};
+    const toolModes = settings.wallet_tools || {};
 
     const merchant = merchants ? Object.values(merchants).find(m => m.api_key === apiKey && m.active) : null;
     if (!merchant) return res.status(401).json({ error: "Invalid API Key" });
 
     const amt = parseFloat(amount);
-    const activeSellers = users ? Object.values(users).filter(u => !u.blocked && u.sell_active && u.upi && parseFloat(u.balance || 0) >= amt) : [];
-    if (activeSellers.length === 0) return res.status(503).json({ error: "No active UPI liquidity available" });
+    const eligibleWallets = [];
 
-    const chosen = activeSellers[Math.floor(Math.random() * activeSellers.length)];
+    if (users) {
+      Object.values(users).forEach(u => {
+        if (!u || u.blocked || !u.sell_active || parseFloat(u.balance || 0) < amt) return;
+        if (Array.isArray(u.wallets)) {
+          u.wallets.forEach(w => {
+            const mode = toolModes[w.provider] || 'both';
+            if (w && w.active === true && mode !== 'buy' && mode !== 'closed' && w.upi) {
+              eligibleWallets.push({ user: u, upi: w.upi, provider: w.provider });
+            }
+          });
+        }
+      });
+    }
+
+    if (eligibleWallets.length === 0) {
+      return res.status(503).json({ error: "No active Sell UPI liquidity available right now" });
+    }
+
+    const chosenSlot = eligibleWallets[Math.floor(Math.random() * eligibleWallets.length)];
+    const chosen = chosenSlot.user;
     const payinId = "PAYIN_" + Date.now();
-    const upiUri = `upi://pay?pa=${chosen.upi}&pn=BBPAY&am=${amt.toFixed(2)}&cu=INR`;
+    const upiUri = `upi://pay?pa=${chosenSlot.upi}&pn=BBPAY&am=${amt.toFixed(2)}&cu=INR`;
 
     await fetch(`${DB}/sells/${payinId}.json`, {
       method: 'PUT',
       body: JSON.stringify({
         user_phone: chosen.phone,
         user_uid: chosen.uid,
-        upi: chosen.upi,
+        upi: chosenSlot.upi,
+        provider: chosenSlot.provider,
         amount: amt,
         mch_id: merchant.id,
         mch_order_id: merchant_order_id || payinId,
         status: "pending_merchant_confirm",
-        time: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) 
+        time: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })
       })
     });
 
-    res.json({ success: true, payin_id: payinId, upi_id: chosen.upi, upi_intent: upiUri, amount: amt });
+    res.json({ success: true, payin_id: payinId, upi_id: chosenSlot.upi, upi_intent: upiUri, amount: amt });
   } catch (e) {
     res.status(500).json({ error: "Server Error" });
   }
 });
 
-// 3. CONFIRM PAYIN -> DEDUCT SELLER TOKEN & LOG 6% COMMISSION
+// 3. CONFIRM PAYIN -> PLUG & PLAY VPS AUTO-VERIFY OR SAFE MANUAL APPROVAL
 app.post('/api/v1/payin/confirm', async (req, res) => {
   try {
     const apiKey = req.headers['x-api-key'];
     const { payin_id, utr } = req.body;
-    if (!apiKey || !payin_id) return res.status(400).json({ error: "Missing payin_id" });
+    if (!apiKey || !payin_id || !utr) return res.status(400).json({ error: "Missing payin_id or UTR" });
 
-    const sRes = await fetch(`${DB}/sells/${payin_id}.json`);
+    const [sRes, cfgRes] = await Promise.all([
+      fetch(`${DB}/sells/${payin_id}.json`),
+      fetch(`${DB}/settings.json`)
+    ]);
     const sell = await sRes.json();
+    const settings = (await cfgRes.json()) || {};
+    const vpsUrl = String(settings.vps_url || '').trim();
+
     if (!sell || sell.status === "paid") return res.status(400).json({ error: "Invalid or already confirmed" });
+
+    // If VPS URL is NOT configured yet -> Hold safely in pending_approval (Blocks Fake UTRs)
+    if (!vpsUrl) {
+      await fetch(`${DB}/sells/${payin_id}.json`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: "pending_approval", utr: String(utr).trim() })
+      });
+      return res.json({ success: true, status: "PENDING_APPROVAL", message: "UTR submitted! Waiting for Admin/VPS verification." });
+    }
+
+    // If VPS URL IS configured -> Check Seller Wallet CREDIT Statement automatically
+    const stRes = await fetch(`${DB}/wallet_statements/${sell.user_phone}.json`);
+    const stmts = (await stRes.json()) || {};
+    const tx = Object.values(stmts).find(t => String(t.utr).trim() === String(utr).trim() && t.type === 'CREDIT');
+
+    if (!tx || Number(tx.amount) !== Number(sell.amount)) {
+      await fetch(`${DB}/sells/${payin_id}.json`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: "failed", utr: String(utr).trim(), fail_reason: "Invalid UTR or Amount mismatch" })
+      });
+      return res.status(400).json({ success: false, status: "FAILED", error: "UTR not verified in seller wallet!" });
+    }
 
     const uRes = await fetch(`${DB}/users/${sell.user_phone}.json`);
     const user = await uRes.json();
@@ -117,7 +170,7 @@ app.post('/api/v1/payin/confirm', async (req, res) => {
 
     await Promise.all([
       fetch(`${DB}/users/${sell.user_phone}/balance.json`, { method: 'PUT', body: JSON.stringify(newBal) }),
-      fetch(`${DB}/sells/${payin_id}.json`, { method: 'PATCH', body: JSON.stringify({ status: "paid", utr: utr || "" }) })
+      fetch(`${DB}/sells/${payin_id}.json`, { method: 'PATCH', body: JSON.stringify({ status: "paid", utr: String(utr).trim() }) })
     ]);
 
     res.json({ success: true, status: "CONFIRMED", deducted_token: sell.amount });
@@ -142,4 +195,4 @@ app.post('/api/v1/notify-merchant', async (req, res) => {
   }
 });
 
-app.listen(process.env.PORT || 3000, () => console.log("BB PAY Gateway API v2.0 Running"));
+app.listen(process.env.PORT || 3000, () => console.log("BB PAY Gateway API v2.1 Running"));
