@@ -65,14 +65,16 @@ app.post('/api/v1/payin', async (req, res) => {
     const { merchant_order_id, amount } = req.body;
     if (!apiKey || !amount) return res.status(400).json({ error: "Missing API Key or amount" });
 
-    const [mRes, uRes, sRes] = await Promise.all([
+    const [mRes, uRes, sRes, sellsRes] = await Promise.all([
       fetch(`${DB}/merchants.json`),
       fetch(`${DB}/users.json`),
-      fetch(`${DB}/settings.json`)
+      fetch(`${DB}/settings.json`),
+      fetch(`${DB}/sells.json`)
     ]);
     const merchants = await mRes.json();
     const users = await uRes.json();
     const settings = (await sRes.json()) || {};
+    const allSells = (await sellsRes.json()) || {};
     const toolModes = settings.wallet_tools || {};
 
     const merchant = merchants ? Object.values(merchants).find(m => m.api_key === apiKey && m.active) : null;
@@ -83,7 +85,15 @@ app.post('/api/v1/payin', async (req, res) => {
 
     if (users) {
       Object.values(users).forEach(u => {
-        if (!u || u.blocked || !u.sell_active || parseFloat(u.balance || 0) < amt) return;
+        if (!u || u.blocked || !u.sell_active) return;
+        let lockedAmt = 0;
+        Object.values(allSells).forEach(s => {
+          if (s && String(s.user_phone) === String(u.phone) && s.status !== 'paid' && s.status !== 'rejected' && s.status !== 'released') {
+            lockedAmt += parseFloat(s.amount || 0);
+          }
+        });
+        const availBal = parseFloat(u.balance || 0) - lockedAmt;
+        if (availBal < amt) return;
         if (Array.isArray(u.wallets)) {
           u.wallets.forEach(w => {
             const mode = toolModes[w.provider] || 'both';
@@ -94,6 +104,7 @@ app.post('/api/v1/payin', async (req, res) => {
         }
       });
     }
+    
 
     if (eligibleWallets.length === 0) {
       return res.status(503).json({ error: "No active Sell UPI liquidity available right now" });
