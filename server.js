@@ -26,7 +26,8 @@ app.post('/api/v1/payout', async (req, res) => {
     const merchants = await mRes.json();
     const merchant = merchants ? Object.values(merchants).find(m => m.api_key === apiKey && m.active) : null;
     if (!merchant) return res.status(401).json({ error: "Invalid API Key" });
-
+    if (merchant.api_mode === 'sell_only') return res.status(403).json({ error: "Merchant is set to Selling Only mode" });
+    
     const amt = parseFloat(amount);
     const rewPct = parseFloat(merchant.user_rew_pct || 3.5);
     const mchCommPct = parseFloat(merchant.comm_pct || 6.0);
@@ -79,7 +80,8 @@ app.post('/api/v1/payin', async (req, res) => {
 
     const merchant = merchants ? Object.values(merchants).find(m => m.api_key === apiKey && m.active) : null;
     if (!merchant) return res.status(401).json({ error: "Invalid API Key" });
-
+    if (merchant.api_mode === 'withdraw_only') return res.status(403).json({ error: "Merchant is set to Withdraw Only mode" });
+    
     const amt = parseFloat(amount);
     const eligibleWallets = [];
 
