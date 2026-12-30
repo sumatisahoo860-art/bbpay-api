@@ -192,20 +192,45 @@ app.post('/api/v1/payin/confirm', async (req, res) => {
   }
 });
 
-// 4. NOTIFY MERCHANT WEBHOOK WHEN PAYOUT APPROVED
+// 4. NOTIFY MERCHANT WEBHOOK WHEN PAYOUT APPROVED (AUTO / MANUAL SWITCH)
 app.post('/api/v1/notify-merchant', async (req, res) => {
   try {
-    const { callback_url, merchant_order_id, status, utr, amount } = req.body;
+    const { callback_url, merchant_order_id, status, utr, amount, order_id, force_manual } = req.body;
     if (!callback_url) return res.json({ skipped: true });
+
+    const cfgRes = await fetch(`${DB}/settings/payout_callback_mode.json`);
+    const cbMode = (await cfgRes.json()) || "auto";
+
+    if (cbMode === "manual" && !force_manual) {
+      if (order_id) {
+        await fetch(`${DB}/orders/${order_id}.json`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            callback_status: "pending",
+            pending_cb_payload: { callback_url, merchant_order_id, status, utr, amount, order_id }
+          })
+        });
+      }
+      return res.json({ success: true, queued_manual: true });
+    }
+
     await fetch(callback_url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ merchant_order_id, status, utr, amount })
     });
-    res.json({ success: true });
+
+    if (order_id) {
+      await fetch(`${DB}/orders/${order_id}.json`, {
+        method: 'PATCH',
+        body: JSON.stringify({ callback_status: "sent" })
+      });
+    }
+    res.json({ success: true, sent: true });
   } catch (e) {
     res.status(500).json({ error: "Callback failed" });
   }
 });
+
 
 app.listen(process.env.PORT || 3000, () => console.log("BB PAY Gateway API v2.1 Running"));
